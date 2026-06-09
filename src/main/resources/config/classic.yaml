@@ -1,0 +1,15 @@
+mode: classic
+modeName: 经典模式
+
+numPlayers: 3
+landlordCardCount: 3
+cardsPerPlayer: 17
+
+baseBid: 1
+maxBid: 3
+
+bombMultiplier: 2
+springMultiplier: 2
+
+shuffleDeck: true
+laiziEnabled: false

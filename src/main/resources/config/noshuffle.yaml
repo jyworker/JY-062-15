@@ -1,0 +1,15 @@
+mode: noshuffle
+modeName: 不洗牌模式
+
+numPlayers: 3
+landlordCardCount: 3
+cardsPerPlayer: 17
+
+baseBid: 1
+maxBid: 3
+
+bombMultiplier: 4
+springMultiplier: 3
+
+shuffleDeck: false
+laiziEnabled: false

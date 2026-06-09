@@ -1,0 +1,16 @@
+mode: laizi
+modeName: 癞子模式
+
+numPlayers: 3
+landlordCardCount: 3
+cardsPerPlayer: 17
+
+baseBid: 1
+maxBid: 3
+
+bombMultiplier: 2
+springMultiplier: 2
+
+shuffleDeck: true
+laiziEnabled: true
+laiziCardCount: 1

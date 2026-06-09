@@ -13,7 +13,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 public class GameRoom {
-    private static final int NUM_PLAYERS = 3;
+    private final ConfigManager configManager;
     private final Map<String, ClientHandler> players = new ConcurrentHashMap<>();
     private final List<String> playerIds = new ArrayList<>();
 
@@ -33,12 +33,20 @@ public class GameRoom {
     private List<Card> lastPlayedCards = new ArrayList<>();
     private CardLogic.Play lastPlayType = null;
 
+    private Card laiziCard = null;
+
     private enum GameState {
         WAITING, BIDDING, PLAYING, INTERMISSION
     }
 
+    public GameRoom(ConfigManager configManager) {
+        this.configManager = configManager;
+    }
+
     public synchronized void addPlayer(ClientHandler clientHandler) {
-        if (players.size() >= NUM_PLAYERS && !playerIds.contains(clientHandler.getPlayer().getId())) {
+        GameConfig config = configManager.getConfig();
+        int numPlayers = config.getNumPlayers();
+        if (players.size() >= numPlayers && !playerIds.contains(clientHandler.getPlayer().getId())) {
             clientHandler.sendMessage(new Message(MessageType.PROMPT, "房间已满，无法加入。"));
             try { clientHandler.getSocket().close(); } catch (Exception e) {}
             return;
@@ -60,7 +68,7 @@ public class GameRoom {
         payload.put("playerNames", playerNames);
         broadcastAll(new Message(MessageType.REGISTER_SUCCESS, payload));
 
-        if (players.size() == NUM_PLAYERS) {
+        if (players.size() == numPlayers) {
             this.gameState = GameState.INTERMISSION;
             broadcastAll(new Message(MessageType.PROMPT, "玩家已满，请输入 'ready' 开始第一局游戏！"));
         }
@@ -69,10 +77,13 @@ public class GameRoom {
     public synchronized void handleReady(String playerId) {
         if (gameState != GameState.INTERMISSION) return;
 
-        readyPlayers.add(playerId);
-        broadcastAll(new Message(MessageType.PROMPT, "玩家 '" + getPlayerNamesMap().get(playerId) + "' 已准备。(" + readyPlayers.size() + "/" + NUM_PLAYERS + ")"));
+        GameConfig config = configManager.getConfig();
+        int numPlayers = config.getNumPlayers();
 
-        if (readyPlayers.size() == NUM_PLAYERS) {
+        readyPlayers.add(playerId);
+        broadcastAll(new Message(MessageType.PROMPT, "玩家 '" + getPlayerNamesMap().get(playerId) + "' 已准备。(" + readyPlayers.size() + "/" + numPlayers + ")"));
+
+        if (readyPlayers.size() == numPlayers) {
             broadcastAll(new Message(MessageType.PROMPT, "所有玩家已准备，2秒后开始下一局..."));
             new Timer().schedule(new TimerTask() {
                 @Override
@@ -84,12 +95,13 @@ public class GameRoom {
     }
 
     private void resetForNewGame() {
+        GameConfig config = configManager.getConfig();
         players.values().forEach(handler -> {
             handler.getPlayer().setLandlord(false);
             handler.getPlayer().getHand().clear();
         });
         this.readyPlayers.clear();
-        this.baseBid = 1;
+        this.baseBid = config.getBaseBid();
         this.scoreMultiplier = 1;
         this.playCounts.clear();
         this.landlordId = null;
@@ -101,44 +113,73 @@ public class GameRoom {
         this.passCount = 0;
         this.biddingTurn = 0;
         this.currentPlayerIndex = -1;
+        this.laiziCard = null;
     }
 
     private void startGame() {
         resetForNewGame();
         this.gameState = GameState.BIDDING;
-        System.out.println("新一局游戏开始！");
+        GameConfig config = configManager.getConfig();
+        int numPlayers = config.getNumPlayers();
+        int landlordCardCount = config.getLandlordCardCount();
+        int cardsPerPlayer = config.getCardsPerPlayer();
+
+        System.out.println("新一局游戏开始！模式: " + config.getModeName());
 
         deck = new ArrayList<>();
         for (Card card : Card.values()) {
             if (card == Card.S || card == Card.B) deck.add(card);
             else for (int i = 0; i < 4; i++) deck.add(card);
         }
-        Collections.shuffle(deck);
 
-        landlordCards = new ArrayList<>(deck.subList(51, 54));
+        if (config.isShuffleDeck()) {
+            Collections.shuffle(deck);
+        }
+
+        int totalCards = numPlayers * cardsPerPlayer + landlordCardCount;
+        landlordCards = new ArrayList<>(deck.subList(numPlayers * cardsPerPlayer, totalCards));
+
+        if (config.isLaiziEnabled()) {
+            Random random = new Random();
+            int laiziIndex = random.nextInt(landlordCards.size());
+            laiziCard = landlordCards.get(laiziIndex);
+            System.out.println("癞子牌: " + laiziCard.getDisplay() + " (癞子模式下同点数所有花色为癞子)");
+        }
 
         Map<String, Object> gameStartPayload = new HashMap<>();
         gameStartPayload.put("playerNames", getPlayerNamesMap());
+        gameStartPayload.put("mode", config.getMode());
+        gameStartPayload.put("modeName", config.getModeName());
+        gameStartPayload.put("bombMultiplier", config.getBombMultiplier());
+        gameStartPayload.put("springMultiplier", config.getSpringMultiplier());
+        if (laiziCard != null) {
+            gameStartPayload.put("laiziCard", laiziCard.getDisplay());
+        }
         broadcastAll(new Message(MessageType.GAME_START, gameStartPayload));
 
-        for (int i = 0; i < NUM_PLAYERS; i++) {
+        for (int i = 0; i < numPlayers; i++) {
             String playerId = playerIds.get(i);
             playCounts.put(playerId, 0);
             ClientHandler handler = players.get(playerId);
-            List<Card> hand = new ArrayList<>(deck.subList(i * 17, (i + 1) * 17));
+            List<Card> hand = new ArrayList<>(deck.subList(i * cardsPerPlayer, (i + 1) * cardsPerPlayer));
             hand.sort(Card.cardComparator());
             handler.setHand(hand);
             Map<String, Object> payload = new HashMap<>();
             payload.put("hand", hand);
+            if (laiziCard != null) {
+                payload.put("laiziCard", laiziCard.getDisplay());
+            }
             handler.sendMessage(new Message(MessageType.DEAL_CARDS, payload));
         }
 
-        currentPlayerIndex = new Random().nextInt(NUM_PLAYERS);
+        currentPlayerIndex = new Random().nextInt(numPlayers);
         promptNextBidder();
     }
 
     private void promptNextBidder() {
-        if (biddingTurn >= NUM_PLAYERS) {
+        GameConfig config = configManager.getConfig();
+        int numPlayers = config.getNumPlayers();
+        if (biddingTurn >= numPlayers) {
             determineLandlord();
             return;
         }
@@ -146,19 +187,22 @@ public class GameRoom {
         Map<String, Object> payload = new HashMap<>();
         payload.put("bidderId", bidderId);
         payload.put("currentBid", baseBid);
+        payload.put("maxBid", config.getMaxBid());
         broadcastAll(new Message(MessageType.BID_INFO, payload));
         biddingTurn++;
     }
 
     public synchronized void handleBid(String playerId, int bid) {
+        GameConfig config = configManager.getConfig();
+        int numPlayers = config.getNumPlayers();
         if (gameState != GameState.BIDDING || !playerId.equals(playerIds.get(currentPlayerIndex))) return;
 
         String playerName = getPlayerNamesMap().get(playerId);
-        if (bid > baseBid && bid <= 3) {
+        if (bid > baseBid && bid <= config.getMaxBid()) {
             baseBid = bid;
             landlordId = playerId;
             broadcastAll(new Message(MessageType.PROMPT, "玩家 " + playerName + " 叫 " + bid + " 分!"));
-            if (bid == 3) {
+            if (bid == config.getMaxBid()) {
                 determineLandlord();
                 return;
             }
@@ -166,7 +210,7 @@ public class GameRoom {
             broadcastAll(new Message(MessageType.PROMPT, "玩家 " + playerName + " 不叫."));
         }
 
-        currentPlayerIndex = (currentPlayerIndex + 1) % NUM_PLAYERS;
+        currentPlayerIndex = (currentPlayerIndex + 1) % numPlayers;
         promptNextBidder();
     }
 
@@ -232,8 +276,9 @@ public class GameRoom {
             return;
         }
 
+        GameConfig config = configManager.getConfig();
         if (currentPlay.isBombOrRocket()) {
-            scoreMultiplier *= 2;
+            scoreMultiplier *= config.getBombMultiplier();
             broadcastAll(new Message(MessageType.PROMPT, "💣 炸弹出现！当前倍率 x" + scoreMultiplier));
         }
 
@@ -264,26 +309,16 @@ public class GameRoom {
         broadcastGameState();
     }
 
-    /**
-     * 【新增】安全地检查玩家是否拥有要出的所有牌（检查数量）
-     * @param hand 玩家的手牌
-     * @param cardsToPlay 玩家要出的牌
-     * @return 如果拥有，返回true，否则返回false
-     */
     private boolean playerHasCards(List<Card> hand, List<Card> cardsToPlay) {
         if (cardsToPlay.isEmpty()) return true;
-        // 统计手牌中每张牌的数量
         Map<Card, Long> handCounts = hand.stream()
                 .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
-        // 统计要出的牌中每张牌的数量
-        Map<Card, Long> playCounts = cardsToPlay.stream()
+        Map<Card, Long> playCountsMap = cardsToPlay.stream()
                 .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
 
-        // 检查要出的每一种牌
-        for (Map.Entry<Card, Long> entry : playCounts.entrySet()) {
+        for (Map.Entry<Card, Long> entry : playCountsMap.entrySet()) {
             Card card = entry.getKey();
             Long countNeeded = entry.getValue();
-            // 如果手牌中没有这张牌，或者数量不够，则验证失败
             if (!handCounts.containsKey(card) || handCounts.get(card) < countNeeded) {
                 return false;
             }
@@ -297,6 +332,7 @@ public class GameRoom {
 
         Player winner = players.get(winnerId).getPlayer();
         boolean isLandlordWinner = winner.isLandlord();
+        GameConfig config = configManager.getConfig();
 
         boolean isSpring = false;
         if (isLandlordWinner) {
@@ -305,12 +341,12 @@ public class GameRoom {
                     .anyMatch(pid -> playCounts.getOrDefault(pid, 0) > 0);
             if (!farmersPlayed) {
                 isSpring = true;
-                scoreMultiplier *= 2;
+                scoreMultiplier *= config.getSpringMultiplier();
             }
         } else {
             if (playCounts.getOrDefault(landlordId, 0) <= 1 && !landlordId.equals(winnerId)) {
                 isSpring = true;
-                scoreMultiplier *= 2;
+                scoreMultiplier *= config.getSpringMultiplier();
             }
         }
 
@@ -333,12 +369,16 @@ public class GameRoom {
         payload.put("isSpring", isSpring);
         payload.put("finalScoreChange", finalScore);
         payload.put("allPlayerScores", getPlayerScoresMap());
+        payload.put("mode", config.getMode());
+        payload.put("modeName", config.getModeName());
 
         broadcastAll(new Message(MessageType.GAME_OVER, payload));
-        System.out.println("游戏结束，胜利者: " + winner.getName());
+        System.out.println("游戏结束，胜利者: " + winner.getName() + "，模式: " + config.getModeName());
     }
 
     public synchronized void handlePass(String playerId) {
+        GameConfig config = configManager.getConfig();
+        int numPlayers = config.getNumPlayers();
         if (gameState != GameState.PLAYING || !playerId.equals(playerIds.get(currentPlayerIndex))) {
             players.get(playerId).sendMessage(new Message(MessageType.PLAY_INVALID, "还没轮到你！"));
             return;
@@ -352,7 +392,7 @@ public class GameRoom {
         String playerName = getPlayerNamesMap().get(playerId);
         broadcastAll(new Message(MessageType.PROMPT, "玩家 " + playerName + " PASS."));
 
-        if (passCount == NUM_PLAYERS - 1) {
+        if (passCount == numPlayers - 1) {
             passCount = 0;
             currentPlayerIndex = playerIds.indexOf(lastPlayerId);
             String nextPlayerName = getPlayerNamesMap().get(playerIds.get(currentPlayerIndex));
@@ -368,7 +408,8 @@ public class GameRoom {
     }
 
     private void nextTurn() {
-        currentPlayerIndex = (currentPlayerIndex + 1) % NUM_PLAYERS;
+        GameConfig config = configManager.getConfig();
+        currentPlayerIndex = (currentPlayerIndex + 1) % config.getNumPlayers();
     }
 
     private void broadcastGameState() {
@@ -401,11 +442,16 @@ public class GameRoom {
             String playerName = handler.getPlayer().getName();
             System.out.println("玩家 " + playerName + "(" + playerId + ") 已断开连接.");
 
-            if (gameState != GameState.WAITING && players.size() < NUM_PLAYERS) {
+            GameConfig config = configManager.getConfig();
+            if (gameState != GameState.WAITING && players.size() < config.getNumPlayers()) {
                 gameState = GameState.INTERMISSION;
                 broadcastAll(new Message(MessageType.PROMPT, "玩家 " + playerName + " 已离开游戏，本局游戏结束。等待新玩家加入..."));
             }
         }
+    }
+
+    public ConfigManager getConfigManager() {
+        return configManager;
     }
 
     private Map<String, Integer> getPlayerScoresMap() {
